@@ -1,0 +1,20 @@
+{
+  "name": "bug-ai-cat-x402-api",
+  "version": "1.0.0",
+  "description": "BUG AI CAT ($QBUG) — Official x402 Pay-Per-Call On-Chain Security & Perp Intelligence API on Base Mainnet (USDC)",
+  "type": "module",
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "test": "node test/smoke-test.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "@x402/core": "latest",
+    "@x402/evm": "latest",
+    "@x402/extensions": "latest",
+    "@x402/hono": "latest",
+    "hono": "^4.7.6"
+  }
+}

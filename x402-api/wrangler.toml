@@ -1,0 +1,9 @@
+name = "bug-ai-cat-x402-api"
+main = "src/worker.mjs"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+X402_NETWORK = "eip155:8453"
+X402_PAY_TO = "0x033de097AcbbbfcB04D0f913F6698D614075f637"
+X402_FACILITATOR_URL = "https://facilitator.payai.network"
