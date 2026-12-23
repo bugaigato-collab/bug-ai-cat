@@ -42,7 +42,7 @@ async function main() {
   const rRoot = await app.request("http://localhost/");
   assert(rRoot.status === 200, "GET / deveria retornar 200");
   const rootJson = await rRoot.json();
-  assert(rootJson.endpoints.length === 11, `Esperados 11 endpoints, encontrados ${rootJson.endpoints.length}`);
+  assert(rootJson.endpoints.length === 12, `Esperados 12 endpoints, encontrados ${rootJson.endpoints.length}`);
 
   const tests = [
     ["pool-trap", `/api/pool-trap?address=${QBUG}`, "10000"],
@@ -54,6 +54,7 @@ async function main() {
     ["age-anomaly", `/api/age-anomaly?address=${QBUG}`, "20000"],
     ["trending", "/api/trending", "30000"],
     ["token", `/api/token?address=${QBUG}`, "50000"],
+    ["quantum-audit", `/api/quantum-audit?address=${AGENT}`, "50000"],
     ["wallet", `/api/wallet?address=${AGENT}`, "100000"],
     ["deployer", `/api/deployer?address=${AGENT}`, "150000"],
   ];

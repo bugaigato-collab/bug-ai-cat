@@ -769,3 +769,184 @@ export async function getBaseTrending() {
     disclaimer: DISCLAIMER,
   };
 }
+
+/**
+ * Auditoria de Prontidao Pos-Quantica (Quantum-Readiness Audit)
+ *
+ * Aceita:
+ *   - address (carteira ou contrato na Base): analisa exposicao de chave publica ECDSA (secp256k1)
+ *     via historico de transacoes de saida + tipo de conta (EOA vs Smart Contract / ERC-4337).
+ *   - url (endpoint HTTPS publico): analisa camada de transporte (HTTPS, HSTS, HTTP/3, borda Cloudflare
+ *     X25519MLKEM768 / NIST FIPS 203) e camada de aplicacao (ML-DSA / /.well-known/pq-pubkey.json).
+ */
+export async function getQuantumReadinessAudit({ address = "", url = "" } = {}) {
+  const cleanAddr = String(address || "").trim();
+  const cleanUrl = String(url || "").trim();
+
+  if (!cleanAddr && !cleanUrl) {
+    return {
+      ok: false,
+      error: "Provide ?address=0x... (Base wallet/contract) and/or ?url=https://... (public API/site)",
+    };
+  }
+  if (cleanAddr && !isEvmAddress(cleanAddr)) {
+    return { ok: false, error: "Invalid Base EVM address (expected 0x + 40 hex chars)" };
+  }
+  if (cleanUrl && !isSafePublicHttpsUrl(cleanUrl)) {
+    return { ok: false, error: "Invalid public https:// URL" };
+  }
+
+  let walletAudit = null;
+  let endpointAudit = null;
+  const recommendations = [];
+
+  if (cleanAddr) {
+    const [addrInfo, outTxs] = await Promise.all([
+      fetchJson(`https://base.blockscout.com/api/v2/addresses/${cleanAddr}`),
+      fetchJson(`https://base.blockscout.com/api/v2/addresses/${cleanAddr}/transactions?filter=from`),
+    ]);
+
+    const isContract = Boolean(addrInfo.data?.is_contract);
+    const isVerified = Boolean(addrInfo.data?.is_verified);
+    const txItems = Array.isArray(outTxs.data?.items) ? outTxs.data.items : [];
+    const outboundTxSampleCount = txItems.length;
+    const publicKeyExposedOnChain = !isContract && outboundTxSampleCount > 0;
+
+    let walletScore = 70;
+    const findings = [];
+
+    if (isContract) {
+      walletScore = 82;
+      findings.push("SMART_CONTRACT_OR_AA_ACCOUNT_UPGRADEABLE_PATH");
+      recommendations.push(
+        "Smart contract / Account Abstraction wallets can adopt post-quantum signature validators (e.g., ML-DSA / Falcon / ERC-4337 modules) without migrating funds to a new address."
+      );
+    } else if (publicKeyExposedOnChain) {
+      walletScore = 42;
+      findings.push("ECDSA_SECP256K1_PUBLIC_KEY_EXPOSED_ON_CHAIN");
+      findings.push(`OUTBOUND_TX_OBSERVED_SAMPLE_${outboundTxSampleCount}`);
+      recommendations.push(
+        "This EOA has already signed outbound transactions, exposing its raw secp256k1 public key on Base. For long-term cold storage, prefer fresh receive-only addresses or ERC-4337 smart wallets."
+      );
+    } else {
+      walletScore = 74;
+      findings.push("ECDSA_PUBLIC_KEY_STILL_HASH_PROTECTED_KECCAK256");
+      recommendations.push(
+        "No outbound transactions detected yet: the raw secp256k1 public key remains hidden behind its Keccak-256 address hash until the first outgoing signature."
+      );
+    }
+
+    const exposureLevel = walletScore >= 75 ? "LOW" : walletScore >= 55 ? "MODERATE" : "HIGH";
+
+    walletAudit = {
+      chain: "base (eip155:8453)",
+      address: cleanAddr,
+      accountType: isContract ? "SMART_CONTRACT" : "EOA",
+      isVerifiedContract: isVerified,
+      outboundTxSampleCount,
+      publicKeyExposedOnChain,
+      quantumReadinessScore: walletScore,
+      exposureLevel,
+      findings,
+    };
+  }
+
+  if (cleanUrl) {
+    const u = new URL(cleanUrl);
+    const pqPubkeyUrl = `${u.origin}/.well-known/pq-pubkey.json`;
+
+    let status = 0;
+    let headersObj = {};
+    let fetchError = null;
+    try {
+      const res = await fetch(cleanUrl, { method: "GET", signal: AbortSignal.timeout(12000) });
+      status = res.status;
+      res.headers.forEach((v, k) => {
+        headersObj[k.toLowerCase()] = v;
+      });
+    } catch (err) {
+      fetchError = err?.message || String(err);
+    }
+
+    const pqManifestRes = await fetchJson(pqPubkeyUrl, {}, 8000);
+    const hasPqPubkeyManifest = Boolean(pqManifestRes.ok && pqManifestRes.data?.applicationLayer?.publicKeyBase64);
+
+    const serverHdr = String(headersObj["server"] || "").toLowerCase();
+    const hasCloudflareEdge = Boolean(headersObj["cf-ray"] || serverHdr.includes("cloudflare"));
+    const hasHsts = Boolean(headersObj["strict-transport-security"]);
+    const hasHttp3 = String(headersObj["alt-svc"] || "").toLowerCase().includes("h3");
+    const hasPqResponseSig = Boolean(headersObj["x-pq-signature"] && headersObj["x-pq-alg"]);
+
+    let apiScore = 30; // base score for HTTPS
+    const findings = [];
+
+    if (fetchError) {
+      apiScore = 10;
+      findings.push("ENDPOINT_UNREACHABLE");
+    } else {
+      findings.push("HTTPS_ENABLED");
+      if (hasCloudflareEdge) {
+        apiScore += 30;
+        findings.push("CLOUDFLARE_EDGE_TLS13_X25519MLKEM768_FIPS203");
+      } else {
+        recommendations.push("Enable hybrid post-quantum TLS 1.3 key exchange (X25519MLKEM768 / NIST FIPS 203) at your CDN or reverse proxy.");
+      }
+      if (hasHsts) {
+        apiScore += 10;
+        findings.push("HSTS_PRESENT");
+      } else {
+        recommendations.push("Add Strict-Transport-Security (HSTS) header to prevent protocol downgrade attacks.");
+      }
+      if (hasHttp3) {
+        apiScore += 5;
+        findings.push("HTTP3_QUIC_ADVERTISED");
+      }
+      if (hasPqPubkeyManifest || hasPqResponseSig) {
+        apiScore += 25;
+        findings.push("APP_LAYER_PQ_SIGNATURE_ML_DSA_FIPS204_DETECTED");
+      } else {
+        recommendations.push("Sign critical API payloads with NIST FIPS 204 (ML-DSA-65) and publish the public key at /.well-known/pq-pubkey.json.");
+      }
+    }
+
+    apiScore = Math.min(100, apiScore);
+    const readinessTier = apiScore >= 85 ? "PQ_READY" : apiScore >= 60 ? "TRANSPORT_PROTECTED" : "LEGACY_CLASSICAL";
+
+    endpointAudit = {
+      url: cleanUrl,
+      httpStatus: status,
+      fetchError,
+      quantumReadinessScore: apiScore,
+      readinessTier,
+      transportLayer: {
+        https: !fetchError,
+        hsts: hasHsts,
+        http3: hasHttp3,
+        cloudflareFips203Edge: hasCloudflareEdge,
+      },
+      applicationLayer: {
+        pqSignatureHeader: headersObj["x-pq-alg"] || null,
+        pqPubkeyManifestFound: hasPqPubkeyManifest,
+        pqPubkeyUrl,
+      },
+      findings,
+    };
+  }
+
+  const scores = [walletAudit?.quantumReadinessScore, endpointAudit?.quantumReadinessScore].filter(
+    (s) => typeof s === "number"
+  );
+  const overallScore = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0;
+
+  return {
+    ok: true,
+    provider: "BUG AI CAT ($QBUG)",
+    standardReference: ["NIST FIPS 203 (ML-KEM)", "NIST FIPS 204 (ML-DSA)"],
+    fetchedAt: new Date().toISOString(),
+    overallQuantumReadinessScore: overallScore,
+    walletAudit,
+    endpointAudit,
+    recommendations,
+    disclaimer: DISCLAIMER,
+  };
+}

@@ -26,9 +26,19 @@ import {
   getBaseWalletAudit,
   getBaseDeployer,
   getBaseTrending,
+  getQuantumReadinessAudit,
   isEvmAddress,
   isSafePublicHttpsUrl,
 } from "./onchain.mjs";
+import { getPqPublicManifest, signReportObject } from "./pq.mjs";
+import {
+  handlePublicNotify,
+  sendTelegramAlert,
+  formatEcosystemAlert,
+  scheduleBackground,
+  getClientIp,
+} from "./notify.mjs";
+import { consumeTrialQuota, TRIAL_DAILY_LIMIT } from "./trial.mjs";
 import { FAVICON_PNG_B64 } from "./favicon-b64.mjs";
 
 const FAVICON_BYTES = Uint8Array.from(atob(FAVICON_PNG_B64), (ch) => ch.charCodeAt(0));
@@ -41,6 +51,7 @@ export function createApp(config = {}) {
   const payTo = String(config.X402_PAY_TO || DEFAULT_PAY_TO).trim();
   const network = String(config.X402_NETWORK || DEFAULT_NETWORK).trim();
   const facilitatorUrl = String(config.X402_FACILITATOR_URL || DEFAULT_FACILITATOR).trim();
+  const pqSeedHex = String(config.PQ_SIGNING_SEED || "").trim();
 
   if (!isEvmAddress(payTo)) {
     throw new Error(`X402_PAY_TO invalido: ${payTo}`);
@@ -48,15 +59,42 @@ export function createApp(config = {}) {
 
   const app = new Hono();
 
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  });
+
   app.use(
     "*",
     cors({
       origin: "*",
-      allowMethods: ["GET", "OPTIONS"],
-      allowHeaders: ["Content-Type", "PAYMENT-SIGNATURE", "X-PAYMENT"],
-      exposeHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-PAYMENT-RESPONSE"],
+      allowMethods: ["GET", "POST", "OPTIONS"],
+      allowHeaders: ["Content-Type", "PAYMENT-SIGNATURE", "X-PAYMENT", "X-Trial-Client"],
+      exposeHeaders: [
+        "PAYMENT-REQUIRED",
+        "PAYMENT-RESPONSE",
+        "X-PAYMENT-RESPONSE",
+        "X-PQ-Alg",
+        "X-PQ-Key-Id",
+        "X-PQ-Payload-Sha256",
+        "X-PQ-Signature",
+        "X-Trial-Limit",
+        "X-Trial-Remaining",
+        "X-Trial-Reset",
+      ],
     })
   );
+
+  async function sendSignedJson(c, payload, status = 200, extraHeaders = {}) {
+    if (status >= 200 && status < 300 && payload && typeof payload === "object") {
+      const { signedObject, headers } = await signReportObject(payload, pqSeedHex);
+      for (const [k, v] of Object.entries(headers)) c.header(k, v);
+      for (const [k, v] of Object.entries(extraHeaders)) c.header(k, v);
+      return c.json(signedObject, status);
+    }
+    for (const [k, v] of Object.entries(extraHeaders)) c.header(k, v);
+    return c.json(payload, status);
+  }
 
   const addrInputSchema = {
     properties: {
@@ -290,6 +328,35 @@ export function createApp(config = {}) {
       },
     },
 
+    "GET /api/quantum-audit": {
+      accepts: [{ scheme: "exact", price: "$0.05", network, payTo }],
+      description:
+        "Post-Quantum Readiness Audit (NIST FIPS 203 & FIPS 204): checks Base wallet ECDSA public-key on-chain exposure (EOA vs Smart Contract) and/or public HTTPS API transport & ML-DSA application-layer readiness.",
+      mimeType: "application/json",
+      extensions: {
+        ...declareDiscoveryExtension({
+          input: {
+            address: "0x2f28e82c7cef692647d0a80a4c79878ceca43168",
+            url: "https://bug-ai-cat-x402-api.bug-ai-cat-x402-api.workers.dev/",
+          },
+          inputSchema: {
+            properties: {
+              address: { type: "string", description: "Optional Base EVM wallet/contract address (0x...)" },
+              url: { type: "string", description: "Optional public https:// API or website URL" },
+            },
+          },
+          output: {
+            example: {
+              ok: true,
+              overallQuantumReadinessScore: 71,
+              walletAudit: { accountType: "EOA", publicKeyExposedOnChain: true, exposureLevel: "HIGH" },
+              endpointAudit: { readinessTier: "PQ_READY", quantumReadinessScore: 100 },
+            },
+          },
+        }),
+      },
+    },
+
     "GET /api/deployer": {
       accepts: [{ scheme: "exact", price: "$0.15", network, payTo }],
       description:
@@ -311,10 +378,58 @@ export function createApp(config = {}) {
     },
   };
 
-  const facilitatorClient = new HTTPFacilitatorClient({ url: facilitatorUrl });
+  const rawFacilitator = new HTTPFacilitatorClient({ url: facilitatorUrl });
+  const FALLBACK_SUPPORTED = {
+    kinds: [
+      { x402Version: 2, scheme: "exact", network },
+      { x402Version: 1, scheme: "exact", network: "base" },
+    ],
+    extensions: ["bazaar"],
+    signers: {},
+  };
+  const facilitatorClient = {
+    async getSupported() {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await rawFacilitator.getSupported();
+          if (res && Array.isArray(res.kinds) && res.kinds.length > 0) return res;
+        } catch {
+          // retry once on cold-start transient network hiccup
+        }
+      }
+      return FALLBACK_SUPPORTED;
+    },
+    verify(paymentPayload, paymentRequirements) {
+      return rawFacilitator.verify(paymentPayload, paymentRequirements);
+    },
+    settle(paymentPayload, paymentRequirements) {
+      return rawFacilitator.settle(paymentPayload, paymentRequirements);
+    },
+  };
   const resourceServer = new x402ResourceServer(facilitatorClient)
     .register(network, new ExactEvmScheme())
     .registerExtension(bazaarResourceServerExtension);
+
+  const routePrices = Object.fromEntries(
+    Object.entries(routes).map(([k, v]) => [k.replace(/^GET\s+/, ""), v.accepts?.[0]?.price || ""])
+  );
+
+  // Alerta automatico no Telegram privado da Criadora sempre que uma rota paga x402 for liquidada (HTTP 200)
+  app.use("/api/*", async (c, next) => {
+    await next();
+    if (c.res.status === 200) {
+      const path = new URL(c.req.url).pathname;
+      const price = routePrices[path] || "USDC";
+      const query = new URL(c.req.url).search || "";
+      const alertText = formatEcosystemAlert({
+        source: "x402_paid",
+        event: `Chamada paga concluida (${price})`,
+        details: `${path}${query}`,
+        page: "bug-ai-cat-x402-api.workers.dev",
+      });
+      scheduleBackground(c, sendTelegramAlert(config, alertText));
+    }
+  });
 
   app.use(
     "/api/*",
@@ -348,9 +463,25 @@ export function createApp(config = {}) {
       { method: "GET", path: "/api/age-anomaly?address=0x...", priceUsd: 0.02, description: "Base token wash-trading & age-to-volume anomaly detector" },
       { method: "GET", path: "/api/trending", priceUsd: 0.03, description: "Trending Base tokens enriched with GoPlus safety flags" },
       { method: "GET", path: "/api/token?address=0x...", priceUsd: 0.05, description: "Full Base token security, liquidity & creator audit" },
+      { method: "GET", path: "/api/quantum-audit?address=0x...&url=https://...", priceUsd: 0.05, description: "Post-Quantum Readiness Audit (NIST FIPS 203/204) for Base wallets & HTTPS APIs" },
       { method: "GET", path: "/api/wallet?address=0x...", priceUsd: 0.10, description: "Base wallet counterparty risk & open token approvals audit" },
       { method: "GET", path: "/api/deployer?address=0x...", priceUsd: 0.15, description: "Base serial deployer forensic contract trace" },
     ],
+    freeTrial: {
+      limitPerIpPerDay: TRIAL_DAILY_LIMIT,
+      routes: [
+        "/trial/hl?asset=BTC",
+        "/trial/pool-trap?address=0x8B889e697192A11cffc07749debF02a49226bfCD",
+        "/trial/x402-check?url=https://bug-ai-cat-x402-api.bug-ai-cat-x402-api.workers.dev/api/hl?asset=BTC",
+        "/trial/hl-extremes",
+        "/trial/quantum-audit?url=https://bug-ai-cat-x402-api.bug-ai-cat-x402-api.workers.dev/",
+      ],
+    },
+    postQuantumSecurity: {
+      transport: "TLS 1.3 X25519MLKEM768 (NIST FIPS 203 — Cloudflare Edge)",
+      signatures: "ML-DSA-65 (NIST FIPS 204 — @noble/post-quantum)",
+      publicKeyManifest: "https://bug-ai-cat-x402-api.bug-ai-cat-x402-api.workers.dev/.well-known/pq-pubkey.json",
+    },
     disclaimer: "Descriptive on-chain data analysis only — not financial advice (NFA).",
   };
 
@@ -378,9 +509,11 @@ export function createApp(config = {}) {
       (ep) => `- ${ep.method} ${baseUrl}${ep.path} — $${ep.priceUsd.toFixed(2)} USDC — ${ep.description}`
     ),
     "",
-    "## Free Discovery Endpoints",
+    "## Free Discovery & Trial Endpoints",
     `- GET ${baseUrl}/ — JSON service catalog`,
     `- GET ${baseUrl}/.well-known/x402.json — x402 discovery manifest`,
+    `- GET ${baseUrl}/.well-known/pq-pubkey.json — NIST FIPS 204 (ML-DSA-65) public verification key`,
+    `- GET ${baseUrl}/trial/hl?asset=BTC — Free trial (${TRIAL_DAILY_LIMIT} calls/IP/day UTC; also supports pool-trap, x402-check, hl-extremes, quantum-audit)`,
     `- GET ${baseUrl}/openapi.json — OpenAPI 3.1.0 schema`,
     `- GET ${baseUrl}/llms.txt — LLM & autonomous agent quick guide`,
     `- GET ${baseUrl}/health — Live healthcheck`,
@@ -406,6 +539,15 @@ export function createApp(config = {}) {
     paths: {
       "/": { get: { security: [], summary: "Public JSON catalog (free)", responses: { "200": { description: "Catalog manifest" } } } },
       "/health": { get: { security: [], summary: "Healthcheck (free)", responses: { "200": { description: "Service status" } } } },
+      "/.well-known/pq-pubkey.json": { get: { security: [], summary: "NIST FIPS 204 (ML-DSA-65) public key & PQ verification manifest (free)", responses: { "200": { description: "Post-Quantum public key manifest" } } } },
+      "/trial/{tool}": {
+        get: {
+          security: [],
+          summary: `Free courtesy trial (${TRIAL_DAILY_LIMIT} calls/IP/day UTC) for hl, pool-trap, x402-check, hl-extremes, or quantum-audit`,
+          parameters: [{ name: "tool", in: "path", required: true, schema: { type: "string", enum: ["hl", "pool-trap", "x402-check", "hl-extremes", "quantum-audit"] } }],
+          responses: { "200": { description: "Live signed trial report" }, "429": { description: "Daily free trial limit reached" } },
+        },
+      },
       "/api/pool-trap": {
         get: {
           summary: "Pre-swap anti-honeypot & pool trap shield on Base ($0.01 USDC)",
@@ -467,6 +609,16 @@ export function createApp(config = {}) {
           responses: { "200": { description: "Full Base token audit" }, "402": { description: "x402 v2 Payment Required ($0.05 USDC on Base)" } },
         },
       },
+      "/api/quantum-audit": {
+        get: {
+          summary: "Post-Quantum Readiness Audit (NIST FIPS 203/204) for Base wallets & HTTPS APIs ($0.05 USDC)",
+          parameters: [
+            { name: "address", in: "query", required: false, schema: { type: "string", pattern: "^0x[a-fA-F0-9]{40}$" } },
+            { name: "url", in: "query", required: false, schema: { type: "string", format: "uri" } },
+          ],
+          responses: { "200": { description: "Post-quantum readiness report signed with ML-DSA-65" }, "402": { description: "x402 v2 Payment Required ($0.05 USDC on Base)" } },
+        },
+      },
       "/api/wallet": {
         get: {
           summary: "Base wallet counterparty risk & open token approvals audit ($0.10 USDC)",
@@ -505,6 +657,7 @@ export function createApp(config = {}) {
   app.get("/", (c) => c.json(manifest));
   app.get("/.well-known/x402", (c) => c.json(manifest));
   app.get("/.well-known/x402.json", (c) => c.json(manifest));
+  app.get("/.well-known/pq-pubkey.json", async (c) => c.json(await getPqPublicManifest(pqSeedHex)));
   app.get("/openapi.json", (c) => c.json(openApiSpec));
   app.get("/llms.txt", (c) => c.text(llmsTxt, 200, { "Content-Type": "text/plain; charset=utf-8" }));
   app.get("/health", (c) =>
@@ -512,6 +665,8 @@ export function createApp(config = {}) {
       ok: true,
       service: "bug-ai-cat-x402-api",
       endpointsCount: manifest.endpoints.length,
+      trialDailyLimit: TRIAL_DAILY_LIMIT,
+      postQuantum: { transport: "TLS 1.3 X25519MLKEM768 (FIPS 203)", signatures: "ML-DSA-65 (FIPS 204)" },
       network,
       payTo,
       facilitator: facilitatorUrl,
@@ -519,18 +674,108 @@ export function createApp(config = {}) {
     })
   );
 
-  // Handlers pagos x402
+  // Centralizacao de notificacoes do ecossistema (BugBioLinks, Kit Streamer, Gatiluz, Links, Docs) -> Telegram
+  app.post("/notify", (c) => handlePublicNotify(c, config));
+
+  // Modo Cortesia / Teste Gratis (3 chamadas gratis por IP/dia UTC, sem quebrar HTTP 402 em /api/*)
+  app.get("/trial/:tool", async (c) => {
+    const tool = String(c.req.param("tool") || "").trim().toLowerCase();
+    const allowedTools = new Set(["hl", "pool-trap", "x402-check", "hl-extremes", "quantum-audit"]);
+    if (!allowedTools.has(tool)) {
+      return c.json(
+        {
+          ok: false,
+          error: "Invalid trial tool. Use one of: hl, pool-trap, x402-check, hl-extremes, quantum-audit",
+        },
+        400
+      );
+    }
+
+    const ip = getClientIp(c);
+    const quota = await consumeTrialQuota(ip, TRIAL_DAILY_LIMIT);
+    const trialHeaders = {
+      "X-Trial-Limit": String(quota.limit),
+      "X-Trial-Remaining": String(quota.remaining),
+      "X-Trial-Reset": quota.resetAt,
+    };
+
+    if (!quota.allowed) {
+      for (const [k, v] of Object.entries(trialHeaders)) c.header(k, v);
+      return c.json(
+        {
+          ok: false,
+          error: `Daily free trial limit (${quota.limit} calls/day) reached. Use the paid x402 endpoint /api/${tool} (from $0.01 USDC on Base) or wait until ${quota.resetAt}.`,
+          paidEndpoint: `${baseUrl}/api/${tool}`,
+          freeTelegramCommunity: "https://t.me/BugAiCat_oficial",
+        },
+        429
+      );
+    }
+
+    let result;
+    let detailLabel = tool;
+    if (tool === "hl") {
+      const asset = c.req.query("asset") || "BTC";
+      detailLabel = `hl?asset=${asset}`;
+      result = await getHyperliquidSignal(asset);
+    } else if (tool === "pool-trap") {
+      const address = c.req.query("address") || "0x8B889e697192A11cffc07749debF02a49226bfCD";
+      if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
+      detailLabel = `pool-trap?address=${address.slice(0, 10)}...`;
+      result = await getPoolTrapCheck(address);
+    } else if (tool === "x402-check") {
+      const targetUrl = c.req.query("url") || `${baseUrl}/api/hl?asset=BTC`;
+      if (!isSafePublicHttpsUrl(targetUrl)) {
+        return c.json({ ok: false, error: "Provide ?url=https://... (valid public HTTPS URL)" }, 400);
+      }
+      detailLabel = `x402-check?url=${targetUrl.slice(0, 60)}`;
+      result = await checkX402Endpoint(targetUrl);
+    } else if (tool === "hl-extremes") {
+      result = await getHyperliquidExtremes();
+    } else if (tool === "quantum-audit") {
+      const address = c.req.query("address") || "";
+      const targetUrl = c.req.query("url") || (!address ? `${baseUrl}/` : "");
+      detailLabel = `quantum-audit (${address ? address.slice(0, 10) + "..." : targetUrl.slice(0, 50)})`;
+      result = await getQuantumReadinessAudit({ address, url: targetUrl });
+    }
+
+    const alertText = formatEcosystemAlert({
+      source: "x402_trial",
+      event: `Teste cortesia (${quota.used}/${quota.limit} hoje)`,
+      details: detailLabel,
+      page: "x402 /trial",
+    });
+    scheduleBackground(c, sendTelegramAlert(config, alertText));
+
+    const status = result?.ok ? 200 : 400;
+    const enriched = result?.ok
+      ? {
+          ...result,
+          trialInfo: {
+            mode: "FREE_COURTESY_TRIAL",
+            usedToday: quota.used,
+            remainingToday: quota.remaining,
+            dailyLimit: quota.limit,
+            resetAtUtc: quota.resetAt,
+            paidEndpoint: `${baseUrl}/api/${tool}`,
+          },
+        }
+      : result;
+    return sendSignedJson(c, enriched, status, trialHeaders);
+  });
+
+  // Handlers pagos x402 (todos assinados com ML-DSA-65 / NIST FIPS 204)
   app.get("/api/pool-trap", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getPoolTrapCheck(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/hl", async (c) => {
     const asset = c.req.query("asset") || "BTC";
     const result = await getHyperliquidSignal(asset);
-    return c.json(result, result.ok ? 200 : 400);
+    return sendSignedJson(c, result, result.ok ? 200 : 400);
   });
 
   app.get("/api/x402-check", async (c) => {
@@ -539,59 +784,66 @@ export function createApp(config = {}) {
       return c.json({ ok: false, error: "Provide ?url=https://... (valid public HTTPS URL)" }, 400);
     }
     const result = await checkX402Endpoint(targetUrl);
-    return c.json(result, 200);
+    return sendSignedJson(c, result, 200);
   });
 
   app.get("/api/hl-extremes", async (c) => {
     const result = await getHyperliquidExtremes();
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/holders", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getHolderDiversity(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/liquidity", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getLiquidityHealth(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/age-anomaly", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getTokenAgeAnomaly(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/trending", async (c) => {
     const result = await getBaseTrending();
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/token", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getBaseTokenScan(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
+  });
+
+  app.get("/api/quantum-audit", async (c) => {
+    const address = c.req.query("address") || "";
+    const targetUrl = c.req.query("url") || "";
+    const result = await getQuantumReadinessAudit({ address, url: targetUrl });
+    return sendSignedJson(c, result, result.ok ? 200 : 400);
   });
 
   app.get("/api/wallet", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getBaseWalletAudit(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   app.get("/api/deployer", async (c) => {
     const address = c.req.query("address") || "";
     if (!isEvmAddress(address)) return c.json({ ok: false, error: "Provide ?address=0x..." }, 400);
     const result = await getBaseDeployer(address);
-    return c.json(result, result.ok ? 200 : 502);
+    return sendSignedJson(c, result, result.ok ? 200 : 502);
   });
 
   return app;
